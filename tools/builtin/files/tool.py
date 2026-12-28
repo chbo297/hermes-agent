@@ -1349,9 +1349,21 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         if cached_search_nf is not None:
             return cached_search_nf
 
-        result = _get_file_ops(task_id).search(
-            pattern=pattern, path=path, target=target, file_glob=file_glob,
-            limit=limit, offset=offset, output_mode=output_mode, context=context, order=order)
+        def _run_search():
+            return _get_file_ops(task_id).search(
+                pattern=pattern, path=path, target=target, file_glob=file_glob,
+                limit=limit, offset=offset, output_mode=output_mode, context=context, order=order)
+
+        try:
+            result = _run_search()
+        except OSError as exc:
+            # LocalEnvironment can lose a short-lived child (ESRCH) racing a
+            # concurrent tool or process-group cleanup. Search is read-only, so
+            # one immediate retry is safe and avoids surfacing a transient error.
+            if getattr(exc, "errno", None) != errno.ESRCH:
+                raise
+            time.sleep(0.05)
+            result = _run_search()
         paths = ResultPaths(task_id)
         omitted = _filter_read_blocked_search_results(result, paths)
         for m in getattr(result, "matches", None) or ():

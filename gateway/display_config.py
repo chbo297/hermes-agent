@@ -29,6 +29,16 @@ _GLOBAL_DEFAULTS: dict[str, Any] = {
     "long_running_notifications": True,
     "busy_ack_detail": True,
     "busy_steer_ack_enabled": True,  # busy_input_mode=steer echo; the text still lands in the run
+    # Whether the visible busy-ack bubble ("↪ Redirected current run", "⏳ Queued…", etc.) is sent in
+    # GROUP chats. In a shared channel these are control-flow noise (and violate the group-output policy),
+    # so platforms with busy group traffic opt out. The input is still steered/queued/interrupted — only
+    # the visible acknowledgement is suppressed. DMs are unaffected.
+    "busy_ack_in_groups": True,
+    # In GROUP chats, prefer steer (fold the follow-up into the running turn; falls back to queue when the
+    # agent can't be steered) over interrupt/redirect (which aborts the in-flight answer). Non-destructive:
+    # a busy shared channel never restarts its current turn just because another message arrived. Only
+    # promotes an "interrupt" mode; an explicit "queue" mode is left as-is. DMs are unaffected.
+    "busy_group_prefer_steer": False,
     # Delete tool-progress / "⏳ Working" bubbles after a SUCCESSFUL final response where deletion is
     # supported (Telegram); failed runs keep them as breadcrumbs.
     "cleanup_progress": False,
@@ -206,6 +216,8 @@ _NORMALISERS: dict[str, Any] = {
     "long_running_notifications": _norm_long_running,
     "busy_ack_detail": _norm_bool,
     "busy_steer_ack_enabled": _norm_bool,
+    "busy_ack_in_groups": _norm_bool,
+    "busy_group_prefer_steer": _norm_bool,
     "thinking_progress": _norm_bool,
     "cleanup_progress": _norm_cleanup_progress,
     "live_status": _norm_tristate("full", "off", {"full", "verb", "off"}, extra_truthy={"all"}),

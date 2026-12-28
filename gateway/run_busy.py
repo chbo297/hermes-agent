@@ -1119,6 +1119,50 @@ class GatewayBusySessionMixin:
             logger.debug("Busy steer ack suppressed for session %s", session_key)
         return steer_ack_enabled
 
+    # Chat types treated as shared/group contexts (mirrors gateway.authz_mixin._GROUP_CHAT_TYPES).
+    _GROUP_ACK_CHAT_TYPES = frozenset({"group", "forum", "channel", "supergroup"})
+
+    def _busy_ack_visible_for_chat(self, event: MessageEvent, session_key: str) -> bool:
+        """Whether the visible busy-ack bubble should be sent for this chat.
+
+        In group/channel contexts the ack ("↪ Redirected current run", "⏳ Queued…") is control-flow
+        noise for bystanders and violates the group-output policy, so it can be suppressed per platform
+        via display.platforms.<p>.busy_ack_in_groups. The input is still steered/queued/interrupted —
+        only the visible acknowledgement is dropped. DMs always get the ack.
+        """
+        chat_type = str(getattr(event.source, "chat_type", "") or "").lower()
+        if chat_type not in self._GROUP_ACK_CHAT_TYPES:
+            return True
+        from gateway.run import _load_gateway_config, _platform_config_key
+        from gateway.display_config import resolve_display_setting
+        enabled = bool(
+            resolve_display_setting(
+                _load_gateway_config(), _platform_config_key(event.source.platform),
+                "busy_ack_in_groups", True,
+            )
+        )
+        if not enabled:
+            logger.debug("Busy ack suppressed in group chat for session %s", session_key)
+        return enabled
+
+    def _busy_group_prefer_steer(self, event: MessageEvent) -> bool:
+        """Whether group follow-ups should steer (→ queue fallback) instead of interrupt/redirect.
+
+        Only meaningful in group/channel contexts; per platform via
+        display.platforms.<p>.busy_group_prefer_steer. See the display_config default for rationale.
+        """
+        chat_type = str(getattr(event.source, "chat_type", "") or "").lower()
+        if chat_type not in self._GROUP_ACK_CHAT_TYPES:
+            return False
+        from gateway.run import _load_gateway_config, _platform_config_key
+        from gateway.display_config import resolve_display_setting
+        return bool(
+            resolve_display_setting(
+                _load_gateway_config(), _platform_config_key(event.source.platform),
+                "busy_group_prefer_steer", False,
+            )
+        )
+
     @property
     def _BUSY_DEMOTED_TAIL(self) -> str:
         return t("gateway.busy.demoted_tail")
@@ -1232,6 +1276,12 @@ class GatewayBusySessionMixin:
             return True
 
         effective_mode = self._effective_busy_input_mode(event.source)
+        # Group follow-ups: promote interrupt -> steer so a busy shared channel folds the new message
+        # into the running turn (steer degrades to queue when unsteerable) instead of aborting the
+        # in-flight answer. Explicit queue mode is left as-is; DMs keep the configured interrupt.
+        if effective_mode == "interrupt" and self._busy_group_prefer_steer(event):
+            logger.debug("Promoting group busy_input_mode interrupt -> steer for session %s", session_key)
+            effective_mode = "steer"
         if self._draining:  # gateway restarting/stopping
             await self._send_busy_drain_notice(event, session_key, effective_mode)
             return True
@@ -1296,6 +1346,12 @@ class GatewayBusySessionMixin:
         if os.environ.get("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true").lower() != "true":
             logger.debug("Busy ack suppressed for session %s", session_key)
             return  # input still processed, just no ack sent
+
+        # Group/channel contexts: the visible ack is control-flow noise for bystanders (and violates
+        # the group-output policy). Suppress the bubble but keep the processed input. Checked before
+        # debounce so a suppressed ack never stamps the "last ack" timestamp.
+        if not self._busy_ack_visible_for_chat(event, session_key):
+            return  # input still processed, just no visible ack in the group
 
         # Debounce (30s) before the config-heavy display lookup.
         now = time.time()

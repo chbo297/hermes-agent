@@ -1694,6 +1694,16 @@ def load_gateway_config_for_runner() -> "GatewayConfig":
     default root, not ``get_hermes_home()`` — a named launcher's home is not the owner
     of the primary adapter map.
     """
+    # Register plugin-provided platforms (e.g. the infoflow directory plugin) BEFORE parsing config.
+    # Config.by_platform() resolves each platform key via Platform(name) and silently drops names that
+    # don't resolve; a user plugin platform only resolves once discover_plugins() has registered it in
+    # platform_registry. Without this, an enabled plugin platform is parsed away and the gateway starts
+    # reporting "No messaging platforms enabled" (idempotent + cached, so this is cheap on re-entry).
+    try:
+        from hermes_cli.plugins import discover_plugins
+        discover_plugins()
+    except Exception:
+        logger.debug("plugin discovery before gateway config parse failed", exc_info=True)
     from hermes_cli.gateway_multiplex_mode import log_multiplex_decision, resolve_multiplex_mode
     cfg = load_gateway_config()
     log_multiplex_decision(resolve_multiplex_mode(cfg))

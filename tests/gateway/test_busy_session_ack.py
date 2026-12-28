@@ -184,6 +184,151 @@ class TestBusySessionAck:
 
 
     @pytest.mark.asyncio
+    async def test_group_ack_suppressed_when_busy_ack_in_groups_false(self, monkeypatch):
+        """Group chat with busy_ack_in_groups=false: no visible ack, but input still processed."""
+        import gateway.run as _gr
+
+        monkeypatch.setattr(
+            _gr, "_load_gateway_config",
+            lambda: {"display": {"platforms": {"telegram": {"busy_ack_in_groups": False}}}},
+        )
+        runner, sentinel = _make_runner()
+        runner._busy_input_mode = "interrupt"
+        adapter = _make_adapter()
+
+        event = _make_event(text="unrelated group chatter")
+        event.source.chat_type = "group"  # shared context — ack is noise
+        sk = build_session_key(event.source)
+
+        agent = MagicMock()
+        agent.get_activity_summary.return_value = {"seconds_since_activity": 1.0}
+        runner._running_agents[sk] = agent
+        runner.adapters[event.source.platform] = adapter
+
+        result = await runner._handle_active_session_busy_message(event, sk)
+
+        assert result is True  # handled
+        adapter._send_with_retry.assert_not_called()  # no visible ack in the group
+        agent.interrupt.assert_called_once_with("unrelated group chatter")  # input still processed
+
+    @pytest.mark.asyncio
+    async def test_group_ack_sent_when_busy_ack_in_groups_true(self, monkeypatch):
+        """Group chat with the default busy_ack_in_groups=true still sends the visible ack."""
+        import gateway.run as _gr
+
+        monkeypatch.setattr(_gr, "_load_gateway_config", lambda: {})  # default True
+        runner, sentinel = _make_runner()
+        runner._busy_input_mode = "interrupt"
+        adapter = _make_adapter()
+
+        event = _make_event(text="hello group")
+        event.source.chat_type = "group"
+        sk = build_session_key(event.source)
+
+        agent = MagicMock()
+        agent.get_activity_summary.return_value = {"seconds_since_activity": 1.0}
+        runner._running_agents[sk] = agent
+        runner.adapters[event.source.platform] = adapter
+
+        result = await runner._handle_active_session_busy_message(event, sk)
+
+        assert result is True
+        adapter._send_with_retry.assert_called_once()  # ack preserved by default
+
+
+    @pytest.mark.asyncio
+    async def test_group_prefer_steer_promotes_interrupt_to_steer(self, monkeypatch):
+        """Group chat + busy_group_prefer_steer: interrupt mode steers instead of aborting the turn."""
+        import gateway.run as _gr
+
+        monkeypatch.delenv("HERMES_GATEWAY_BUSY_STEER_ACK_ENABLED", raising=False)
+        monkeypatch.setattr(
+            _gr, "_load_gateway_config",
+            lambda: {"display": {"platforms": {"telegram": {
+                "busy_group_prefer_steer": True, "busy_ack_in_groups": False,
+            }}}},
+        )
+        runner, sentinel = _make_runner()
+        runner._busy_input_mode = "interrupt"  # configured interrupt, promoted to steer for the group
+        adapter = _make_adapter()
+
+        event = _make_event(text="fold this into the run")
+        event.source.chat_type = "group"
+        sk = build_session_key(event.source)
+        runner.adapters[event.source.platform] = adapter
+
+        agent = MagicMock()
+        agent.steer = MagicMock(return_value=True)
+        runner._running_agents[sk] = agent
+
+        with patch("gateway.platforms.base.merge_pending_message_event") as mock_merge:
+            result = await runner._handle_active_session_busy_message(event, sk)
+
+        assert result is True
+        agent.steer.assert_called_once()  # folded into running turn
+        agent.interrupt.assert_not_called()  # NOT aborted
+        mock_merge.assert_not_called()  # successful steer doesn't replay as a next turn
+        adapter._send_with_retry.assert_not_called()  # group ack suppressed
+
+    @pytest.mark.asyncio
+    async def test_group_prefer_steer_falls_back_to_queue_not_interrupt(self, monkeypatch):
+        """When the agent can't be steered, the group follow-up queues — it never interrupts."""
+        import gateway.run as _gr
+
+        monkeypatch.setattr(
+            _gr, "_load_gateway_config",
+            lambda: {"display": {"platforms": {"telegram": {
+                "busy_group_prefer_steer": True, "busy_ack_in_groups": False,
+            }}}},
+        )
+        runner, sentinel = _make_runner()
+        runner._busy_input_mode = "interrupt"
+        runner._queued_events = {}
+        adapter = _make_adapter()
+
+        event = _make_event(text="new group message")
+        event.source.chat_type = "group"
+        sk = build_session_key(event.source)
+        runner.adapters[event.source.platform] = adapter
+
+        agent = MagicMock(spec=["get_activity_summary", "interrupt"])  # no steer() -> unsteerable
+        agent.get_activity_summary.return_value = {"seconds_since_activity": 1.0}
+        runner._running_agents[sk] = agent
+
+        result = await runner._handle_active_session_busy_message(event, sk)
+
+        assert result is True
+        agent.interrupt.assert_not_called()  # demoted to queue, never interrupts
+        assert adapter._pending_messages.get(sk) is event  # queued as next turn
+
+    @pytest.mark.asyncio
+    async def test_dm_not_affected_by_group_prefer_steer(self, monkeypatch):
+        """busy_group_prefer_steer only applies to groups — a DM keeps the configured interrupt."""
+        import gateway.run as _gr
+
+        monkeypatch.setattr(
+            _gr, "_load_gateway_config",
+            lambda: {"display": {"platforms": {"telegram": {"busy_group_prefer_steer": True}}}},
+        )
+        runner, sentinel = _make_runner()
+        runner._busy_input_mode = "interrupt"
+        adapter = _make_adapter()
+
+        event = _make_event(text="dm follow-up")  # chat_type defaults to "private"
+        sk = build_session_key(event.source)
+        runner.adapters[event.source.platform] = adapter
+
+        agent = MagicMock()
+        agent.get_activity_summary.return_value = {"seconds_since_activity": 1.0}
+        runner._running_agents[sk] = agent
+
+        result = await runner._handle_active_session_busy_message(event, sk)
+
+        assert result is True
+        agent.interrupt.assert_called_once_with("dm follow-up")  # interrupt preserved in DM
+
+
+    @pytest.mark.asyncio
     async def test_steer_mode_calls_agent_steer_no_interrupt_no_queue(self, monkeypatch):
         """busy_input_mode='steer' injects via agent.steer() and skips queueing."""
         import gateway.run as _gr

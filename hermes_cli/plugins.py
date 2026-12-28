@@ -149,6 +149,12 @@ VALID_HOOKS: set[str] = {
     # auth/pairing and dispatch. Kwargs: event, gateway, session_store. Return {"action": "skip",
     # "reason"} -> drop; {"action": "rewrite", "text"} -> replace event.text; "allow"/None -> normal.
     "pre_gateway_dispatch", "post_gateway_admission",  # post_*: fail-open consume, gateway/run_inbound_consumer.py
+    # post_gateway_session_resolved (fork): fired once the gateway has resolved the final
+    # SessionEntry for an incoming message, after topic/session routing and before agent
+    # processing (gateway/run_turn_prepare.py::_hmwa_open_session). Observers only; return values ignored.
+    # Kwargs: event, source, session_id, session_key, platform, chat_id, chat_type, user_id,
+    # user_name, is_new_session, was_auto_reset, reset_reason.
+    "post_gateway_session_resolved",
     # agent_loop_stopped: an agent turn was interrupted mid-run (/stop, or the running-agent
     # fast-path of /new; see gateway/run.py::_interrupt_and_clear_session). Kwargs: session_key,
     # platform, reason, invalidation_reason. Return values are ignored.
