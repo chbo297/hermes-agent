@@ -5,6 +5,7 @@ provider-specific work lives in build_kwargs (max_tokens, reasoning, extra_body)
 """
 
 import json
+import logging
 from typing import Any
 from urllib.parse import urlparse
 
@@ -17,7 +18,15 @@ from agent.message_sanitization import normalize_finish_reason as _normalize_fin
 from agent.moonshot_schema import is_moonshot_model, sanitize_moonshot_tools
 from agent.prompt_builder import DEVELOPER_ROLE_MODELS
 from agent.transports.base import ProviderTransport
-from agent.transports.types import NormalizedResponse, ToolCall, Usage
+from agent.transports.types import NormalizedResponse, ToolCall, Usage, build_tool_call
+
+logger = logging.getLogger("agent.transports.chat_completions")
+
+# Keys allowed in an assistant-message envelope that a model sometimes emits as *text*
+# instead of as a structured tool call (see _recover_leaked_tool_call_envelope). Requiring
+# the parsed object's keys to be a subset of these keeps us from misreading ordinary prose
+# that merely happens to contain a ``tool_calls`` field.
+_ENVELOPE_KEYS = frozenset({"content", "tool_calls", "role", "refusal", "reasoning", "reasoning_content"})
 
 # xAI reserves ``tool_search`` for its server-side tool (HTTP 400 on client
 # declarations); aliased on the wire, mapped back in normalize_response.
@@ -39,6 +48,60 @@ _STRIP_MSG_KEYS = (
 )
 _STRIP_TC_KEYS = ("call_id", "response_item_id")
 _HIGH_EFFORTS = {"high", "xhigh", "max", "ultra"}
+
+
+def _parse_envelope_entry(entry: Any) -> tuple[str, Any] | None:
+    """One tool-call entry from a leaked envelope -> ``(name, arguments)`` or ``None``.
+
+    Accepts both the flat hermes shape ``{"name", "arguments"}`` and the OpenAI wire shape
+    ``{"function": {"name", "arguments"}}``. ``arguments`` may be a dict or a JSON string;
+    ``build_tool_call`` serialises either.
+    """
+    if not isinstance(entry, dict):
+        return None
+    fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
+    name = fn.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    return name, fn.get("arguments", {})
+
+
+def _recover_leaked_tool_call_envelope(content: str) -> list[ToolCall] | None:
+    """Recover tool calls a model emitted as assistant *text* instead of a structured call.
+
+    Some models behind OpenAI-compatible proxies occasionally print the whole assistant
+    message envelope — ``{"content": "", "tool_calls": [{"name": ..., "arguments": ...}]}`` —
+    as plain text. ``normalize_response`` then finds no structured ``tool_calls``, the turn
+    ends ``finish_reason=stop``, and the raw JSON blob is delivered to the user (on the
+    Infoflow gateway it was posted into a work group). Mirrors the Codex/Harmony leak
+    recovery in ``codex_responses_adapter.py`` (``_TOOL_CALL_LEAK_PATTERN``).
+
+    Returns the recovered calls only when the text is *exactly* such an envelope (keys a
+    subset of ``_ENVELOPE_KEYS`` and every entry well-formed); otherwise ``None`` so ordinary
+    prose that merely mentions ``tool_calls`` is never misread as a call.
+    """
+    stripped = content.strip()
+    if not (stripped.startswith("{") and stripped.endswith("}") and '"tool_calls"' in stripped):
+        return None
+    try:
+        envelope = json.loads(stripped)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(envelope, dict) or not set(envelope).issubset(_ENVELOPE_KEYS):
+        return None
+    raw_calls = envelope.get("tool_calls")
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return None
+    recovered: list[ToolCall] = []
+    for entry in raw_calls:
+        parsed = _parse_envelope_entry(entry)
+        if parsed is None:
+            return None  # all-or-nothing: a malformed entry means this isn't a clean leak
+        name, arguments = parsed
+        call_id = entry.get("id") if isinstance(entry, dict) else None
+        recovered.append(build_tool_call(call_id, name, arguments))
+    return recovered
+
 
 
 def _rename_tool_search_bridge_for_xai(tools: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, str]]:
@@ -542,6 +605,22 @@ class ChatCompletionsTransport(ProviderTransport):
                 content = refusal
                 if finish_reason in (None, "stop"):
                     finish_reason = "content_filter"
+
+        # Tool-call leak recovery: a model occasionally emits the whole assistant-message
+        # envelope ``{"content": ..., "tool_calls": [...]}`` as plain text instead of a
+        # structured call. Reparse it into real tool calls so the JSON blob is executed
+        # rather than delivered to the user (on Infoflow it was posted into a work group).
+        if not tool_calls and isinstance(content, str) and content.strip():
+            recovered = _recover_leaked_tool_call_envelope(content)
+            if recovered:
+                logger.warning(
+                    "Recovered %d tool call(s) leaked into assistant text content (model emitted the "
+                    "message envelope as text, not structured tool_calls); snippet: %r",
+                    len(recovered), content.strip()[:200],
+                )
+                tool_calls = recovered
+                content = ""
+                finish_reason = "tool_calls"
 
         return NormalizedResponse(
             content=content, tool_calls=tool_calls, finish_reason=finish_reason,

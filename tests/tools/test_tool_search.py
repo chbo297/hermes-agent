@@ -988,3 +988,25 @@ class TestDeferredCallSchemaProbe:
         }, calls)
 
         assert validate_deferred_call_args(name, {"payload": {"anything": True}}) is None
+
+
+def test_eager_tools_are_never_deferred():
+    from tools.tool_search import (
+        ToolSearchConfig, classify_tools, is_deferrable_tool_name,
+    )
+
+    cfg = ToolSearchConfig.from_raw({"enabled": "on", "eager": ["infoflow_get_message_history"]})
+    assert cfg.effective_eager_tools == frozenset({"infoflow_get_message_history"})
+    # eager wins even when the tool is explicitly in defer
+    assert not is_deferrable_tool_name(
+        "infoflow_get_message_history",
+        defer_tools=frozenset({"infoflow_get_message_history"}),
+        eager_tools=cfg.effective_eager_tools,
+    )
+    visible, deferrable = classify_tools(
+        [_td("infoflow_get_message_history"), _td("session_search")],
+        defer_tools=frozenset({"infoflow_get_message_history", "session_search"}),
+        eager_tools=cfg.effective_eager_tools,
+    )
+    assert [t["function"]["name"] for t in visible] == ["infoflow_get_message_history"]
+    assert [t["function"]["name"] for t in deferrable] == ["session_search"]
