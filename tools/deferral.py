@@ -508,8 +508,9 @@ def _search_description(deferred_count: int, listing: Optional[str], listing_for
         (f"Search {deferred_count} additional tools that are loaded on demand. "
          if deferred_count else "Search remote connector tools (email, calendars, issue trackers, and more). ")
         + "Send one keyword query per capability you need; returns matching tool names "
-        f"and descriptions. Then `{TOOL_DESCRIBE_NAME}` loads schemas and `{TOOL_CALL_NAME}` "
-        "invokes. Tools already in your tool list need no search."
+        f"and descriptions. Then call `{TOOL_DESCRIBE_NAME}` directly to load schemas and "
+        f"`{TOOL_CALL_NAME}` to invoke one deferred tool. Tools already in your tool list "
+        "need no search."
         + (_CONNECTIONS_HINT if connections_granted else ""))
     if not listing:
         return desc
@@ -556,6 +557,7 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
         _bridge_schema(
             TOOL_DESCRIBE_NAME,
             f"Load the full JSON schemas for tools returned by `{TOOL_SEARCH_NAME}`. "
+            f"Call {TOOL_DESCRIBE_NAME} directly — never through `{TOOL_CALL_NAME}`. "
             f"Required before `{TOOL_CALL_NAME}` if a tool's parameters are unknown. "
             "Batch every schema you need into one call.",
             {
@@ -569,9 +571,15 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
         ),
         _bridge_schema(
             TOOL_CALL_NAME,
-            "Invoke deferred tools: `calls` is an array of {name, arguments}, one entry per "
-            "invocation (batch independent calls; results come back in order). Arguments match "
-            f"the schema from `{TOOL_DESCRIBE_NAME}`; approvals and hooks apply as usual.",
+            "Invoke ONE deferred tool per call. `calls` must contain exactly one "
+            "{name, arguments} entry for local tools: never batch multiple local tools "
+            "and never mix local tools with connectors__ tools in one call. Only "
+            "connectors__ tools may be batched together. Never wrap tool_search, "
+            "tool_describe, tool_call, or a tool already listed directly in your tool "
+            "list. `arguments` must be a JSON object matching the schema from "
+            f"`{TOOL_DESCRIBE_NAME}`; approvals and hooks apply as usual. "
+            'Example: {"calls":[{"name":"infoflow_get_message_history",'
+            '"arguments":{"limit":20}}]}',
             {
                 "calls": {
                     "type": "array",
@@ -583,7 +591,10 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
                         },
                         "required": ["name", "arguments"],
                     },
-                    "description": "One or more independent deferred tool invocations.",
+                    "description": (
+                        "A single-entry array for local tools. Multiple entries are only "
+                        "allowed when every entry is a connectors__ tool."
+                    ),
                 },
             },
             ["calls"],
